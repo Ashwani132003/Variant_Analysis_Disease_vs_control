@@ -1,0 +1,133 @@
+#!/usr/bin/env bash
+###############################################################################
+# FINAL lncRNA VARIANT + SEQUENCE PIPELINE
+# - ALWAYS re-run HC + GenotypeGVCFs
+###############################################################################
+
+set -uo pipefail
+trap 'echo " ERROR at line $LINENO (exit code $?)"' ERR
+
+#################################
+# CONFIG
+#################################
+REF_GENOME="/media/ashwani/CyberX_4TB_1/Ashwani/Ref_hg38/hg38.fa"
+LNCRNA_BED="/media/ashwani/CyberX_4TB_1/Ashwani/Ref_hg38/hg38_gencode_v49_all_lncRNAs.bed"
+GATK_JAR="/opt/gatk-4.5.0.0/gatk-package-4.5.0.0-local.jar"
+
+THREADS=2
+SSD_BASE="/home/ashwani/gatk_work_GSE159984"
+
+TMPDIR="$SSD_BASE/tmp"
+LOGDIR="$SSD_BASE/logs"
+SEQDIR="$SSD_BASE/sequences"
+TSVDIR="$SSD_BASE/variants_tsv"
+
+mkdir -p "$TMPDIR" "$LOGDIR" "$SEQDIR" "$TSVDIR"
+
+#################################
+# MUST RUN FROM variants/  (has SRR folders containing sample_split.bam files)
+#################################
+if ! ls variant_SRR* >/dev/null 2>&1; then
+    echo " Run this script from the variants/ directory"
+    exit 1
+fi
+
+#################################
+# MAIN LOOP
+#################################
+for dir in variant_SRR*/; do
+    SRR="${dir%/}"
+    SRR="${SRR#variant_}"
+
+    echo -e "\n=============================="
+    echo " Processing $SRR"
+    echo "=============================="
+
+    BAM="variant_${SRR}/sample_split.bam"
+    GVCF="variant_${SRR}/all_lncRNAs.g.vcf.gz"
+    FINAL_VCF="$SSD_BASE/${SRR}.all_lncRNAs.final.vcf.gz"
+    VARIANT_TSV="$TSVDIR/${SRR}.lncRNA_variants.tsv"
+    SRR_SEQ_DIR="$SEQDIR/$SRR"
+
+    mkdir -p "$SRR_SEQ_DIR"
+
+    #################################
+    # 1 ALWAYS RUN HaplotypeCaller
+    #################################
+    echo " Running HaplotypeCaller (force re-run)"
+    rm -f "$GVCF" "$GVCF.tbi" "$GVCF.csi"
+
+    java -Djava.io.tmpdir="$TMPDIR" -jar "$GATK_JAR" \
+        HaplotypeCaller \
+        -R "$REF_GENOME" \
+        -I "$BAM" \
+        -O "$GVCF" \
+        -ERC GVCF \
+        -L "$LNCRNA_BED" \
+        --native-pair-hmm-threads "$THREADS" \
+        &> "$LOGDIR/${SRR}.haplotypecaller.log"
+
+    #################################
+    # 2 ALWAYS RUN GenotypeGVCFs
+    #################################
+    echo " Running GenotypeGVCFs (force re-run)"
+    rm -f "$FINAL_VCF" "$FINAL_VCF.tbi" "$FINAL_VCF.csi"
+
+    java -Djava.io.tmpdir="$TMPDIR" -jar "$GATK_JAR" \
+        GenotypeGVCFs \
+        -R "$REF_GENOME" \
+        -V "$GVCF" \
+        -O "$FINAL_VCF" \
+        &> "$LOGDIR/${SRR}.genotype.log"
+
+    bcftools index -f "$FINAL_VCF"
+
+    #################################
+    # 3 INIT VARIANT TSV (once)
+    #################################
+    if [[ ! -f "$VARIANT_TSV" ]]; then
+        echo -e "SRR\tGene\tCHROM\tPOS\tREF\tALT\tTYPE\tQUAL\tFILTER" \
+        > "$VARIANT_TSV"
+    fi
+
+    #################################
+    # 4 PER-lncRNA LOOP
+    #################################
+    awk -F'\t' '!/^#/ {print $1,$2,$3,$4,$6}' "$LNCRNA_BED" |
+    while read chr start end gene strand; do
+
+        region="${chr}:${start}-${end}"
+        FASTA_OUT="$SRR_SEQ_DIR/${gene}.fa"
+        REF_FA="$TMPDIR/${SRR}_${gene}_ref.fa"
+
+        #################################
+        # FASTA (variant-applied sequence)
+        #################################
+        samtools faidx "$REF_GENOME" "$region" > "$REF_FA"
+
+        bcftools consensus \
+            -f "$REF_FA" \
+            "$FINAL_VCF" \
+            > "$TMPDIR/cons.fa"
+
+        if [[ "$strand" == "-" ]]; then
+            seqtk seq -r "$TMPDIR/cons.fa" > "$FASTA_OUT"
+        else
+            mv "$TMPDIR/cons.fa" "$FASTA_OUT"
+        fi
+
+        #################################
+        # VARIANT TSV (exact REF / ALT)
+        #################################
+        bcftools view -r "$region" "$FINAL_VCF" |
+        bcftools query -f "${SRR}\t${gene}\t%CHROM\t%POS\t%REF\t%ALT\t%TYPE\t%QUAL\t%FILTER\n" \
+        >> "$VARIANT_TSV"
+
+    done
+
+done
+
+echo -e "\n PIPELINE FINISHED SUCCESSFULLY"
+echo " lncRNA FASTA  : $SEQDIR"
+echo " Variant TSVs  : $TSVDIR"
+echo " Logs          : $LOGDIR"
